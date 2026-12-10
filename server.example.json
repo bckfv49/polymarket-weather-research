@@ -1,0 +1,5 @@
+{
+  "target": "user@weatherbot.example",
+  "key": "work/keys/server.pem",
+  "knownHosts": "work/keys/known_hosts"
+}

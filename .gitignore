@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+work/
+/server.local.json
+/.env
+*.pem
+*.key
+/outputs/*
+!/outputs/*.md
+/outputs/*REPORT.md
+/outputs/СЕРВЕР_ИНСТРУКЦИЯ.md
+!/outputs/API_CHECKS.json
+!/outputs/SOURCE_AUDIT_DATA.json

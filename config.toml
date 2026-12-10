@@ -1,0 +1,24 @@
+# Все суммы — виртуальные доллары. Подключения кошелька нет.
+city = "NYC"
+station = "KLGA"
+timezone = "America/New_York"
+database = "outputs/weather.sqlite3"
+initial_balance = 1000.0
+event_budget = 10.0
+decision_local_time = "18:00"
+decision_grace_seconds = 360
+execution_delay_seconds = 30
+execution_timeout_seconds = 600
+poll_seconds = 300
+max_book_age_seconds = 360
+max_forecast_age_hours = 6
+min_training_days = 30
+training_lookback_days = 180
+horizon_tolerance_hours = 3
+model_margin = 0.05
+max_buy_price = 0.90
+slippage_allowance = 0.01
+book_levels = 20
+request_timeout_seconds = 20
+request_retries = 2
+user_agent = "NYCWeatherResearch/1.0 (personal local paper research)"

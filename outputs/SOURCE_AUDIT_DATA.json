@@ -1,0 +1,135 @@
+{
+  "repos": {
+    "jattree": {
+      "commit": "0fca06711e70703f0bfdaa94fa126a6452791c86",
+      "url": "https://github.com/jattree/weather-edge.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "balles": {
+      "commit": "e5ef5e615f8de3615152092dce35a8b8a8757670",
+      "url": "https://github.com/BallesJr/polymarket-weather-edge.git",
+      "license_files": []
+    },
+    "natestokens": {
+      "commit": "f618e993179428a6d82f11356568a5f38e2aab31",
+      "url": "https://github.com/natestokens/polymarket-weather-bot.git",
+      "license_files": []
+    },
+    "mkhlndrv": {
+      "commit": "e3042c15ef4d7f2ff95fe5ac05f45c7027119689",
+      "url": "https://github.com/mkhlndrv/polymarket_trading.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "mihir": {
+      "commit": "ccbf651b316157501ae3074093f1ac4724dceebb",
+      "url": "https://github.com/MihirM9/polymarket-weather-bot.git",
+      "license_files": []
+    },
+    "aadi": {
+      "commit": "6630804256e0169c4428a78508d29579acf34906",
+      "url": "https://github.com/AadiXD200/polymarket-weather-bot.git",
+      "license_files": []
+    },
+    "idle": {
+      "commit": "b0ab757ff96269d75059ac2ef5d92e187626fd9e",
+      "url": "https://github.com/idlepraxis/polymarket-weather-bot.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "tobias": {
+      "commit": "6529ad48042a7be18fff785c1a9b84b772345601",
+      "url": "https://github.com/tobiasbischoff/polymarket-weather-bot.git",
+      "license_files": []
+    },
+    "technosheen": {
+      "commit": "f2668af6db8e0366f993d680c43879368c18cf9a",
+      "url": "https://github.com/technosheen/weatherbot.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "yann": {
+      "commit": "1f635a245595788728a95ad71c60b37a8f6b9214",
+      "url": "https://github.com/yannbellec/polymarket-weather-bot.git",
+      "license_files": []
+    },
+    "vulfff": {
+      "commit": "7c499d136af9164f08b2a8a0dadb57f8b4db2b5f",
+      "url": "https://github.com/vulfff/polyWeather.git",
+      "license_files": []
+    },
+    "risedown": {
+      "commit": "d0895bbdef52cae9b84fb349d531c44ccd759200",
+      "url": "https://github.com/risedownlabs/polymarket-weather-bot.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "polymaker": {
+      "commit": "4f32103591c9582ccd012bdf10f77d86e5879444",
+      "url": "https://github.com/warproxxx/poly-maker.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "jared": {
+      "commit": "e31bd3bf0373e3589bde8fb1797ba8042fe4ae09",
+      "url": "https://github.com/jaredzwick/polymarket-trading-bot.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "discount": {
+      "commit": "f3034b408628dee0036d1576454ea9eb57070ff7",
+      "url": "https://github.com/discountifu/polymarket-trading-bot.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "octobot": {
+      "commit": "08e2c835578e536a2e2228da67352ca3405177d9",
+      "url": "https://github.com/Drakkar-Software/OctoBot-prediction-market.git",
+      "license_files": [
+        "LICENSE"
+      ]
+    },
+    "agent-skills": {
+      "commit": "91ee44ae113e958affd20cd505c6e9d9d6100e0b",
+      "url": "https://github.com/Polymarket/agent-skills.git",
+      "license_files": []
+    },
+    "agents": {
+      "commit": "081f2b5594c37edeb9d3780a778c084d5b6f2743",
+      "url": "https://github.com/Polymarket/agents.git",
+      "license_files": [
+        "LICENSE.md"
+      ]
+    }
+  },
+  "balles_snapshot_recalculation": {
+    "n": 3742,
+    "win_rate": 0.31106360235168357,
+    "avg_entry": 0.3161378941742384,
+    "pnl": -1116.3488,
+    "trade_t_naive": -2.4040770176134565,
+    "opening_days": 159
+  },
+  "balles_current_status_counts": {
+    "LOST": 3876,
+    "WON": 1560,
+    "EXPIRED": 9
+  },
+  "natestokens_csv": {
+    "header_columns": 17,
+    "row_widths": {
+      "14": 34,
+      "17": 32
+    },
+    "note": "Ragged CSV: do not infer performance with a naive DictReader."
+  }
+}

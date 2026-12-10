@@ -1,0 +1,81 @@
+[
+  {
+    "source": "AWC_METAR",
+    "url": "https://aviationweather.gov/api/data/metar?ids=KLGA&format=json&hours=72",
+    "received": "2026-12-02T18:50:18.040726+00:00",
+    "source_time": "Wed, 02 Dec 2026 18:50:18 GMT",
+    "status": 200,
+    "error": null,
+    "response_sha256": "b6753ad83d3f06c6c6b4c969ea0e7437ed85e990117820deb362095eea5dae9d"
+  },
+  {
+    "source": "CLOB",
+    "url": "https://clob.polymarket.com/book?token_id=1158453093850811667789447830174189969714461627991092377601536583451862370816",
+    "received": "2026-12-02T18:50:17.445274+00:00",
+    "source_time": "Wed, 02 Dec 2026 18:50:17 GMT",
+    "status": 200,
+    "error": null,
+    "response_sha256": "75dc7b7702f37a7252cec8e7e89f31783376af2e87cfd74b1e4a6f3e2e548c99"
+  },
+  {
+    "source": "Gamma_events",
+    "url": "https://gamma-api.polymarket.com/events?slug=highest-temperature-in-nyc-on-november-30-2026",
+    "received": "2026-12-02T18:49:44.843354+00:00",
+    "source_time": "Wed, 02 Dec 2026 18:48:22 GMT",
+    "status": 200,
+    "error": null,
+    "response_sha256": "ea02de83637357fe6848000be5b20bc6905acf47859b091052b4885be90ccd46"
+  },
+  {
+    "source": "Gamma_search",
+    "url": "https://gamma-api.polymarket.com/public-search?q=highest+temperature+in+nyc&limit_per_type=20&events_status=active",
+    "received": "2026-12-02T18:49:42.494007+00:00",
+    "source_time": "Wed, 02 Dec 2026 18:49:42 GMT",
+    "status": 200,
+    "error": null,
+    "response_sha256": "52abbfa70fa1de62e1050da6fa4c8f1b5cd450583f2b7b5a2be7b1a73634df05"
+  },
+  {
+    "source": "NWS_forecast",
+    "url": "https://api.weather.gov/gridpoints/OKX/37,46/forecast/hourly",
+    "received": "2026-12-02T18:49:46.006446+00:00",
+    "source_time": "Wed, 02 Dec 2026 18:49:45 GMT",
+    "status": 200,
+    "error": null,
+    "response_sha256": "92e181616c25ac44dd72beddb210f506e0c1a88219519f2828fa73ca60536acd"
+  },
+  {
+    "source": "NWS_points",
+    "url": "https://api.weather.gov/points/40.7792,-73.8800",
+    "received": "2026-12-02T18:46:04.546170+00:00",
+    "source_time": "Wed, 02 Dec 2026 18:46:04 GMT",
+    "status": 200,
+    "error": null,
+    "response_sha256": "924ea7f93b1abef9ce9e271526810264c3cc37e9ae6b2bc8f40a187d33aebf51"
+  },
+  {
+    "source": "NWS_station",
+    "url": "https://api.weather.gov/stations/KLGA",
+    "received": "2026-12-02T18:46:03.988608+00:00",
+    "source_time": "Wed, 02 Dec 2026 18:46:04 GMT",
+    "status": 200,
+    "error": null,
+    "response_sha256": "73a349a13bcf3762cb63726e9eb67c8b57e535ed01fb813f55be4bed2052c1e8"
+  },
+  {
+    "source": "OpenMeteo_single_runs",
+    "url": "https://single-runs-api.open-meteo.com/v1/forecast?latitude=40.7794&longitude=-73.8803&hourly=temperature_2m&temperature_unit=fahrenheit&timezone=America%2FNew_York&models=gfs_seamless&run=2026-12-01T00:00&forecast_days=3",
+    "checked_date": "2026-12-02",
+    "status": null,
+    "error": "SSL: CERTIFICATE_VERIFY_FAILED: certificate has expired",
+    "used_in_bot": false
+  },
+  {
+    "source": "OpenMeteo_forecast",
+    "url": "https://api.open-meteo.com/v1/forecast?latitude=40.77917&longitude=-73.88&daily=temperature_2m_max&timezone=America%2FNew_York&temperature_unit=fahrenheit",
+    "checked_date": "2026-12-02",
+    "status": null,
+    "error": "SSL: CERTIFICATE_VERIFY_FAILED: certificate has expired",
+    "used_in_bot": false
+  }
+]

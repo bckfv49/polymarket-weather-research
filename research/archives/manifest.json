@@ -1,0 +1,23 @@
+{
+  "weatherclown": {
+    "archive": "archives/weatherclown.tar.gz",
+    "files": 23,
+    "activity_rows": 1863,
+    "bytes": 807795,
+    "sha256": "63e99f23fb32ca26d67d9caccda7cc53e5ba9fbf0b6be1e487644a840a40324f"
+  },
+  "241532532432": {
+    "archive": "archives/241532532432.tar.gz",
+    "files": 452,
+    "activity_rows": 181314,
+    "bytes": 65536382,
+    "sha256": "ad69ac8328e3bd20489d9add1afbfe4b3ca7fdf05cde3dabca5c6350a9ca4382"
+  },
+  "third": {
+    "archive": "archives/third.tar.gz",
+    "files": 96,
+    "activity_rows": 18536,
+    "bytes": 14445192,
+    "sha256": "0674c34a425ba888c2a9044386b400734bcd7f368b51ff883a2e7785063451fc"
+  }
+}

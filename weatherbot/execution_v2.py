@@ -6,7 +6,7 @@ without changing cash or rewriting their historical execution assumptions.
 import json,math,hashlib
 from datetime import timedelta
 from zoneinfo import ZoneInfo
-from .core import now,stamp,dt,dump,fee_per_share,official_winner
+from .core import now,stamp,dt,dump,fee_per_share,official_winner,current_book,matches_holding
 from .storage import balance,meta
 from .portfolio import scenarios,target_increment
 from .intraday_model import predict,kelly_budget,day_bounds
@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS v_disposals(id TEXT PRIMARY KEY,lot_id TEXT,time TEXT
 CREATE TABLE IF NOT EXISTS v_tape(id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint TEXT UNIQUE,
  token TEXT,time TEXT,received TEXT,side TEXT,price REAL,qty REAL,generation TEXT,body TEXT);
 CREATE INDEX IF NOT EXISTS v_tape_token ON v_tape(token,id);
+CREATE TABLE IF NOT EXISTS v_depth(id INTEGER PRIMARY KEY AUTOINCREMENT,token TEXT,received TEXT,time TEXT,generation TEXT,levels TEXT);
+CREATE INDEX IF NOT EXISTS v_depth_token ON v_depth(token,id);
 CREATE TABLE IF NOT EXISTS v_ws_books(token TEXT PRIMARY KEY,received TEXT,time TEXT,generation TEXT,body TEXT);
 '''
 EPS=1e-7
@@ -66,28 +68,52 @@ def room(db,cfg,event,at,exclude=None):
     opened=sum(r['basis'] for r in lots(db))+reserved
     return max(0,min(balance(db)-reserved,cfg['event_budget']-used,50-opened))
 
-def feed(db,at):
-    r=db.execute("SELECT value FROM meta WHERE key='v_feed'").fetchone()
-    if not r:return None
-    p=json.loads(r[0])
-    return p if p.get('connected') and 0<=(at-dt(p['time'])).total_seconds()<=25 else None
+FEED_TIMEOUT_SECONDS = 25
 
-def quote(db,token,at,ws=False):
+
+def feed_snapshot(db):
+    r=db.execute("SELECT value FROM meta WHERE key='v_feed'").fetchone()
+    return json.loads(r[0]) if r else None
+
+
+def market_snapshot(db):
+    # Read the heartbeat and books from one SQLite snapshot. The stream can
+    # keep writing in WAL mode while both paper accounts use these copies.
+    with db:
+        db.execute('BEGIN')
+        heartbeat = feed_snapshot(db)
+        generation = heartbeat.get('generation') if heartbeat else None
+        books = {r['token']: r for r in db.execute('SELECT * FROM v_ws_books WHERE generation=?', (generation,))}
+        return now(), (heartbeat, books)
+
+
+def feed(db,at,market=None):
+    p = feed_snapshot(db) if market is None else market[0]
+    if p and p.get('connected') and 0 <= (at-dt(p['time'])).total_seconds() <= FEED_TIMEOUT_SECONDS:
+        return p
+    return None
+
+def quote(db,token,at,ws=False,market=None,required='both'):
     if ws:
-        r=db.execute('SELECT * FROM v_ws_books WHERE token=?',(token,)).fetchone();f=feed(db,at)
+        r = (db.execute('SELECT * FROM v_ws_books WHERE token=?',(token,)).fetchone()
+             if market is None else market[1].get(token))
+        f = feed(db,at,market)
         if not r or not f or f['generation']!=r['generation']:return None
         source=r['time'];received=r['received'];raw=json.loads(r['body']);evidence={'ws':dict(r)}
     else:
-        r=db.execute('SELECT * FROM books WHERE token=? AND received<=? ORDER BY id DESC LIMIT 1',(token,stamp(at))).fetchone()
+        r=db.execute('SELECT * FROM books WHERE token=? AND received<=? ORDER BY received DESC,id DESC LIMIT 1',(token,stamp(at))).fetchone()
         if not r:return None
         source=r['source_time'];received=r['received'];raw=json.loads(r['body']);evidence={'book_id':r['id']}
-    if not 0<=(at-dt(received)).total_seconds()<=180 or not 0<=(dt(received)-dt(source)).total_seconds()<=180:return None
+    if not current_book(source, received, at, 180):
+        return None
     for side in ('bids','asks'):
         if any(not math.isfinite(float(x[k])) for x in raw.get(side,[]) for k in ('price','size')):return None
         if any(not 0<float(x['price'])<1 or float(x['size'])<0 for x in raw.get(side,[])):return None
-    if not raw.get('bids') or not raw.get('asks'):return None
-    bid=max(float(x['price']) for x in raw['bids']);ask=min(float(x['price']) for x in raw['asks'])
-    if bid>ask:return None
+    bid = max((float(x['price']) for x in raw.get('bids',[]) if float(x['size'])>0), default=None)
+    ask = min((float(x['price']) for x in raw.get('asks',[]) if float(x['size'])>0), default=None)
+    if bid is None and required!='asks':return None
+    if ask is None and required!='bids':return None
+    if bid is not None and ask is not None and bid>ask:return None
     return raw,bid,ask,evidence
 
 def sell_depth(levels,quantity,limit,schedule):
@@ -127,7 +153,7 @@ def dispose(db,token,qty,cash,at,kind,key,evidence):
 
 def cancel(db,oid,reason):db.execute("UPDATE v_orders SET status='cancelled',reason=? WHERE id=? AND status='pending'",(reason,oid))
 
-def submit(db,cfg,event,b,side,token,action,price,qty,at,model_received,reason,extra=None):
+def submit(db,cfg,event,b,side,token,action,price,qty,at,model_received,reason,extra=None,market=None):
     if action not in ('BUY','SELL','HEDGE_MERGE') or not math.isfinite(price) or not math.isfinite(qty) or not 0<price<1 or qty<=0:return False
     if side not in ('YES','NO') or token!=b['yes' if side=='YES' else 'no']:return False
     if abs(price/b['tick']-round(price/b['tick']))>1e-6:return False
@@ -138,12 +164,16 @@ def submit(db,cfg,event,b,side,token,action,price,qty,at,model_received,reason,e
     oid='v2:'+event['id']+':'+token+':'+action+':'+str(int(at.timestamp())//900)
     if db.execute('SELECT 1 FROM v_orders WHERE id=?',(oid,)).fetchone():return False
     p={'limit':price,'fee':b['fee'],'rules_hash':event['rules_hash'],'model_received':model_received,
-       'tick':b['tick'],'min_size':b['min_size'],**(extra or {})}
+       'tick':b['tick'],'min_size':b['min_size'],'bounds':[b['lo'],b['hi']],**(extra or {})}
     queue=0.
     if action=='BUY':
-        q=quote(db,token,at,ws=True)
+        q=quote(db,token,at,ws=True,market=market)
         if not q or price>=q[2]-EPS:return False
-        p['generation']=feed(db,at)['generation']
+        if cfg.get('paired_execution'):
+            p['paired_token']=b['no' if side=='YES' else 'yes']
+            p['seen_tx']=[]
+            p['trade_volume']={'direct':0.,'mirror':0.,'applied':0.}
+        p['generation']=q[3]['ws']['generation']
         # All displayed bids at or above our quote are ahead; no cancellation credit.
         queue=sum(float(x['size']) for x in q[0]['bids'] if float(x['price'])>=price-EPS)
         p['queue_initial']=queue;p['activation_checked']=False;p['quote_evidence']=q[3]
@@ -169,51 +199,155 @@ def event_for_order(db,r,at):
     e=json.loads(er['parsed']);p=json.loads(r['payload'])
     b=next((x for x in e['bins'] if x['id']==r['market_id']),None)
     if e['skip'] or e['closed'] or e['rules_hash']!=p['rules_hash'] or not b or not b['tradable'] or b['tick']!=p['tick'] or b['fee']!=p['fee'] or b['min_size']!=p['min_size']:return None
+    if 'bounds' in p and p['bounds'] != [b['lo'],b['hi']]:return None
+    own, other = (b['yes'],b['no']) if r['side']=='YES' else (b['no'],b['yes'])
+    if r['token'] != own or p.get('paired_token',other) != other or p.get('opposite_token',other) != other:
+        return None
     return e,b
 
-def tick(db,cfg,at=None,paused=False):
-    at=at or now()
-    for original in active(db):
-        with db:
-            db.execute('BEGIN IMMEDIATE')
-            r=db.execute('SELECT * FROM v_orders WHERE id=?',(original['id'],)).fetchone();p=json.loads(r['payload'])
-            if r['status']!='pending':continue
-            if paused:cancel(db,r['id'],'Пауза оператора');continue
-            if at>=dt(r['expires']):cancel(db,r['id'],'Истёк срок заявки');continue
-            if not event_for_order(db,r,at):cancel(db,r['id'],'Изменились правила, шаг цены или свежесть рынка');continue
-            if not 0<=(at-dt(p['model_received'])).total_seconds()<=3600:cancel(db,r['id'],'Устарел прогноз');continue
-            if at<dt(r['active_after']):continue
-            if r['action']=='BUY':execute_maker(db,cfg,r,p,at)
-            else:execute_exit(db,r,p,at)
-    settle(db,at)
+def process_pending(db, cfg, order_id, checked_at, paused):
+    """Run inside the writer transaction that established checked_at."""
+    order = db.execute("SELECT * FROM v_orders WHERE id=? AND status='pending'", (order_id,)).fetchone()
+    if not order:
+        return
+    if paused:
+        cancel(db, order_id, 'Пауза оператора')
+        return
+    payload = json.loads(order['payload'])
+    expired = checked_at >= dt(order['expires'])
+    if expired and order['action'] == 'BUY' and not payload.get('activation_checked'):
+        cancel(db, order_id, 'Истёк срок заявки')
+        return
+    if not event_for_order(db, order, checked_at):
+        cancel(db, order_id, 'Изменились условия или свежесть рынка')
+        return
+    if not 0 <= (checked_at - dt(payload['model_received'])).total_seconds() <= 3600:
+        cancel(db, order_id, 'Устарел прогноз')
+        return
+    if checked_at < dt(order['active_after']):
+        return
+    if order['action'] == 'BUY':
+        execute_maker(db, cfg, order, payload, checked_at)
+    else:
+        execute_exit(db, order, payload, checked_at)
+    if expired:
+        # Process eligible evidence received before the deadline, then expire
+        # only a still-open remainder.
+        cancel(db, order_id, 'Истёк срок заявки')
+
+
+def tick_accounts(accounts, at=None, paused=False):
+    """All accounts share a SQLite connection, market snapshot and clock."""
+    pending = [(account, cfg, row['id']) for account, cfg in accounts for row in active(account)]
+    checked_at = at
+    if pending:
+        connection = accounts[0][0]
+        with connection:
+            connection.execute('BEGIN IMMEDIATE')
+            # The stream can update while waiting for the lock. Read the clock
+            # only once, after the feed and tape are stable for both accounts.
+            if checked_at is None:
+                checked_at = now()
+            for account, cfg, order_id in pending:
+                process_pending(account, cfg, order_id, checked_at, paused)
+    if checked_at is None:
+        checked_at = now()
+    for account, _ in accounts:
+        settle(account, checked_at)
+
+
+def tick(db, cfg, at=None, paused=False):
+    tick_accounts([(db, cfg)], at, paused)
+
+
+def paired_volume(payload, trade, mirror):
+    tx = json.loads(trade['body']).get('transaction_hash')
+    seen = payload.setdefault('seen_tx', [])
+    if 'trade_volume' not in payload:
+        if not tx or tx in seen:
+            return 0.
+        seen.append(tx)
+        return trade['qty']
+    if tx and tx in seen:
+        return 0.
+    if tx:
+        seen.append(tx)
+
+    volume = payload['trade_volume']
+    leg = 'mirror' if mirror else 'direct'
+    volume[leg] += trade['qty']
+    if not tx:
+        volume['missing_hash'] = True
+    if volume.get('missing_hash'):
+        # Without a common trade ID, either leg may describe the same trades.
+        # Count only the increase in the larger cumulative volume.
+        attributable = max(volume['direct'], volume['mirror'])
+    else:
+        attributable = volume['direct'] + volume['mirror']
+    increment = max(0., attributable - volume['applied'])
+    volume['applied'] += increment
+    return increment
+
 
 def execute_maker(db,cfg,r,p,at):
-    f=feed(db,at)
-    if not f or f['generation']!=p['generation']:cancel(db,r['id'],'Разрыв или устаревание ленты');return
+    f = feed_snapshot(db)
+    if not f:
+        cancel(db, r['id'], 'Нет состояния ленты')
+        return
+    age = (at - dt(f['time'])).total_seconds()
+    if age < 0:
+        # A newer snapshot cannot be used at this timestamp. Try on the next tick.
+        return
+    if f['generation'] != p['generation']:
+        cancel(db, r['id'], 'Лента переподключилась')
+        return
+    if not f.get('connected'):
+        cancel(db, r['id'], 'Соединение с лентой закрыто')
+        return
+    if age > FEED_TIMEOUT_SECONDS:
+        cancel(db, r['id'], f'Нет сообщений ленты дольше {FEED_TIMEOUT_SECONDS} секунд')
+        return
     if not p.get('activation_checked'):
         q=quote(db,r['token'],at,ws=True)
-        if not q or p['limit']>=q[2]-EPS:cancel(db,r['id'],'Post-only: цена пересекла продажу до активации');return
+        if not q:
+            cancel(db,r['id'],'Нет свежего двустороннего стакана при активации')
+            return
+        if p['limit']>=q[2]-EPS:cancel(db,r['id'],'Post-only: цена пересекла продажу до активации');return
         # Re-estimate conservatively after simulated submission latency.
         ahead=max(r['queue'],sum(float(x['size']) for x in q[0]['bids'] if float(x['price'])>=p['limit']-EPS))
         last=db.execute('SELECT coalesce(max(id),0) FROM v_tape').fetchone()[0]
         p['activation_checked']=True
+        p['activated']=stamp(at)
+        p['queue_active']=ahead
+        if p.get('paired_token'):
+            p['activation_book']=q[3]
         db.execute('UPDATE v_orders SET queue=?,last_tape=?,payload=? WHERE id=?',(ahead,last,dump(p),r['id']))
         return
-    rows=db.execute('SELECT * FROM v_tape WHERE token=? AND id>? AND received<=? ORDER BY id',(r['token'],r['last_tape'],stamp(at))).fetchall()
+    pair=p.get('paired_token')
+    rows=db.execute('SELECT * FROM v_tape WHERE token IN (?,?) AND id>? AND received<=? ORDER BY id',
+                    (r['token'],pair,r['last_tape'],stamp(at))).fetchall()
     queue=r['queue'];filled=r['filled'];spent=r['spent']
     for t in rows:
         db.execute('UPDATE v_orders SET last_tape=? WHERE id=?',(t['id'],r['id']))
-        if t['generation']!=p['generation'] or t['time']<r['active_after'] or t['time']>=r['expires']:continue
+        if t['generation']!=p['generation'] or t['time']<p.get('activated',r['active_after']):continue
+        if t['time']>=r['expires'] or t['received']>=r['expires']:continue
         if not 0<=(dt(t['received'])-dt(t['time'])).total_seconds()<=15 or (at-dt(t['received'])).total_seconds()>180:continue
-        # Strict trade-through only: at-price prints alone never fill the paper order.
-        if t['side']!='SELL' or t['price']>=p['limit']-EPS:continue
-        available=max(0,t['qty']-queue);queue=max(0,queue-t['qty'])
+        mirror=t['token']!=r['token']
+        if t['side']!=('BUY' if mirror else 'SELL'):continue
+        price=1-t['price'] if mirror else t['price']
+        touch=abs(price-p['limit'])<=EPS
+        if price>p['limit']+EPS or (touch and not pair):continue
+        volume=t['qty']
+        if pair:
+            volume=paired_volume(p,t,mirror)
+            db.execute('UPDATE v_orders SET payload=? WHERE id=?',(dump(p),r['id']))
+        available=max(0,volume-queue);queue=max(0,queue-volume)
         # Only 25% of residual observed volume is attributed to us.
         q=min(available*.25,r['quantity']-filled,room(db,cfg,r['event_id'],at,r['id'])/p['limit'])
         q=math.floor(q*1e6)/1e6
         if q<=EPS:continue
         cost=q*p['limit'];key=r['id']+':tape:'+str(t['id'])
-        db.execute('INSERT INTO v_fills VALUES(?,?,?,?,?,?,?)',(key,r['id'],stamp(at),q,-cost,0,dump({'tape_id':t['id'],'queue_after':queue,'policy':'strict_through_25pct'})))
+        db.execute('INSERT INTO v_fills VALUES(?,?,?,?,?,?,?)',(key,r['id'],stamp(at),q,-cost,0,dump({'tape_id':t['id'],'queue_after':queue,'policy':'paired_queue_25pct' if pair else 'strict_through_25pct','mirror':mirror,'touch':touch,'effective_price':price})))
         db.execute('INSERT INTO ledger VALUES(?,?,?,?)',('v-fill:'+key,stamp(at),-cost,'maker paper BUY'))
         db.execute('INSERT INTO v_lots VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET original_qty=original_qty+excluded.qty,original_cost=original_cost+excluded.basis,qty=qty+excluded.qty,basis=basis+excluded.basis',
              (r['id'],r['event_id'],r['market_id'],r['token'],r['side'],stamp(at),q,cost,q,cost,p['rules_hash']))
@@ -245,17 +379,27 @@ def execute_exit(db,r,p,at):
     db.execute('INSERT INTO v_fills VALUES(?,?,?,?,?,?,?)',(key,r['id'],stamp(at),matched['qty'],cash,matched['fee'],dump({'book_id':book['id'],**matched})))
     db.execute("UPDATE v_orders SET status='filled',filled=?,spent=?,reason='Выход исполнен; неисполненный остаток отменён' WHERE id=?",(matched['qty'],-cash,r['id']))
 
+def settlement_matches(db, event, lot, winner):
+    if lot['rules_hash'] != event['rules_hash']:
+        return False
+    entry = db.execute('SELECT payload FROM v_orders WHERE id=?',(lot['id'],)).fetchone()
+    bounds = json.loads(entry[0]).get('bounds') if entry else None
+    return matches_holding(event,lot,winner,bounds)
+
+
 def settle(db,at):
     for event_id in {r['event_id'] for r in lots(db)}:
         er=db.execute('SELECT * FROM events WHERE id=?',(event_id,)).fetchone()
         if not er:continue
         e=json.loads(er['parsed']);winner=official_winner(json.loads(er['raw']))
         if e['skip'] or not winner:continue
+        recorded=db.execute('SELECT winner FROM results WHERE event_id=?',(event_id,)).fetchone()
+        if recorded and recorded[0]!=winner:continue
         with db:
             db.execute('BEGIN IMMEDIATE')
             for token in {r['token'] for r in lots(db,event=event_id)}:
                 held=lots(db,token=token)
-                if any(r['rules_hash']!=e['rules_hash'] for r in held):continue
+                if not all(settlement_matches(db,e,lot,winner) for lot in held):continue
                 qty=sum(r['qty'] for r in held);won=(held[0]['market_id']==winner)==(held[0]['side']=='YES')
                 cash=qty if won else 0;key='settle:'+token
                 db.execute('INSERT INTO ledger VALUES(?,?,?,?)',('v-'+key,stamp(at),cash,dump({'winner':winner})))
@@ -263,7 +407,7 @@ def settle(db,at):
             for r in active(db):
                 if r['event_id']==event_id:cancel(db,r['id'],'Событие рассчитано')
 
-def evaluate(db,cfg,at=None,paused=False):
+def evaluate(db,cfg,at=None,paused=False,market=None):
     from .intraday import latest_request
     at=at or now();today=at.astimezone(ZoneInfo(cfg['timezone'])).date();summary=[]
     forecast=latest_request(db,'ENSEMBLE',at,3600);obs=latest_request(db,'AWC_METAR',at,300)
@@ -271,16 +415,16 @@ def evaluate(db,cfg,at=None,paused=False):
         e=json.loads(er['parsed']);pid='v2:'+e['id']+':'+str(int(at.timestamp())//900)
         if e['skip'] or e['closed'] or not 0<=(at-dt(er['received'])).total_seconds()<=300:continue
         if db.execute('SELECT 1 FROM i_predictions WHERE id=?',(pid,)).fetchone():continue
-        payload={'event':e,'asof':stamp(at),'model_request':forecast['id'],'model_received':forecast['received'],'observation_request':obs['id'],'execution_version':2}
+        payload={'event':e,'asof':stamp(at),'model_request':forecast['id'],'model_received':forecast['received'],'observation_request':obs['id'],'execution_version':3 if cfg.get('paired_execution') else 2}
         try:
             model=predict(json.loads(forecast['body']),e,at,json.loads(obs['body']));payload.update(model)
-            result=plan(db,cfg,e,model,at,forecast['received'],paused);payload.update(result)
+            result=plan(db,cfg,e,model,at,forecast['received'],paused,market=market);payload.update(result)
         except (ValueError,TypeError,KeyError) as exc:payload['reason']=str(exc)
         with db:db.execute('INSERT OR IGNORE INTO i_predictions VALUES(?,?,?,?)',(pid,e['id'],stamp(at),dump(payload)))
         summary.append({'day':e['day'],'reason':payload['reason']})
     return summary
 
-def plan(db,cfg,e,model,at,model_received,paused):
+def plan(db,cfg,e,model,at,model_received,paused,market=None):
     if paused:return {'reason':'Пауза оператора'}
     mids={};candidates=[];actions=[]
     equity=balance(db)+sum(r['basis'] for r in lots(db))
@@ -291,13 +435,18 @@ def plan(db,cfg,e,model,at,model_received,paused):
         for side,token,other,lower,upper in [('YES',b['yes'],b['no'],model['yes_lower'][b['id']],1-model['no_lower'][b['id']]),('NO',b['no'],b['yes'],model['no_lower'][b['id']],1-model['yes_lower'][b['id']])]:
             if db.execute("SELECT 1 FROM v_orders WHERE token=? AND status='pending'",(token,)).fetchone():continue
             held=lots(db,token=token);quantity=sum(r['qty'] for r in held);basis=sum(r['basis'] for r in held)
-            q=quote(db,token,at);opp=quote(db,other,at)
-            if quantity>EPS and q:
+            if quantity>EPS:
+                # Selling needs a bid. A covered merge only needs an ask on the
+                # opposite outcome. Near resolution the other side is often empty.
+                q=quote(db,token,at,required='bids')
+                opp=quote(db,other,at,required='asks')
                 # Max half the holding per review; small lots may be closed entirely.
                 amount=quantity/2 if quantity/2>=b['min_size'] else quantity
-                sell=sell_depth(q[0]['bids'],amount,q[1],b['fee'])
                 choices=[]
-                if sell['qty']>=b['min_size']:choices.append(('SELL',sell['cash']/sell['qty'],q[1],sell['qty'],{}))
+                if q:
+                    sell=sell_depth(q[0]['bids'],amount,q[1],b['fee'])
+                    if sell['qty']>=b['min_size']:
+                        choices.append(('SELL',sell['cash']/sell['qty'],q[1],sell['qty'],{}))
                 if opp:
                     available=max(0,balance(db)-sum(reserve(r) for r in active(db)))
                     hedged=opposite_depth(opp[0]['asks'],amount,opp[2],b['fee'],available)
@@ -312,7 +461,7 @@ def plan(db,cfg,e,model,at,model_received,paused):
                         continue
             # Never initiate a naked opposite entry: it is reserved for covered exits.
             if lots(db,token=other) or db.execute("SELECT 1 FROM v_orders WHERE token=? AND status='pending'",(other,)).fetchone():continue
-            ws=quote(db,token,at,ws=True)
+            ws=quote(db,token,at,ws=True,market=market)
             if not ws or ws[2]-ws[1]>.08:continue
             price=math.floor(min(.90,ws[1]+b['tick'],ws[2]-b['tick'])/b['tick']+1e-8)*b['tick']
             if price<.03 or lower-price<.05:continue
@@ -330,7 +479,7 @@ def plan(db,cfg,e,model,at,model_received,paused):
             candidates.append((size*(lower-price),b,side,token,price,size,{'target_cost':target,'already_committed':committed,'scenario_pnl_after':outcomes,'probability_lower':lower}))
     if candidates:
         _,b,side,token,price,size,extra=max(candidates,key=lambda x:x[0])
-        if submit(db,cfg,e,b,side,token,'BUY',price,size,at,model_received,'Пассивная лимитная покупка',extra):actions.append('BUY')
+        if submit(db,cfg,e,b,side,token,'BUY',price,size,at,model_received,'Пассивная лимитная покупка',extra,market=market):actions.append('BUY')
     baseline={k:v/sum(mids.values()) for k,v in mids.items()} if len(mids)==len(e['bins']) and sum(mids.values())>0 else None
     return {'reason':', '.join(actions) if actions else 'Нет подходящей цены, лимита риска или непрерывной ленты','candidates':len(candidates),'market_probabilities':baseline}
 

@@ -12,17 +12,37 @@ try {
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     if (!(Test-Path -LiteralPath $keyPath)) { throw 'Не найден ключ доступа к серверу. Откройте файл из исходной папки проекта.' }
     $sshArgs = @('-i', $keyPath, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', "UserKnownHostsFile=$hostsPath", '-o', 'ConnectTimeout=15')
-    Write-Host 'Получаю свежие результаты трёх ботов с сервера...'
-    $serviceState = & ssh @sshArgs $serverTarget 'systemctl show weatherbot weatherbot-early weatherbot-intraday -p Id -p ActiveState -p MainPID' 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Не удалось подключиться к серверу: $serviceState" }
+    function Invoke-ReportTransfer([string]$program, [string[]]$parameters) {
+        # A dropped SSH transport returns 255. Retry the same read only.
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $output = & $program @parameters
+            if ($LASTEXITCODE -eq 0) { return $output }
+            if ($LASTEXITCODE -ne 255 -or $attempt -eq 3) {
+                throw 'Сервер не передал отчёты. Предыдущая сводка сохранена с прежней датой.'
+            }
+            Start-Sleep -Seconds $attempt
+        }
+    }
+    Write-Host 'Получаю свежие результаты с сервера...'
+    $serviceState = Invoke-ReportTransfer 'ssh' ($sshArgs + @($serverTarget, 'systemctl show weatherbot weatherbot-early weatherbot-intraday -p Id -p ActiveState -p MainPID && if test -r /var/lib/weatherbot-forecast/FORECAST_COMPARISON.md; then echo forecast=$(systemctl is-active weatherbot-forecast); fi'))
+    $downloads = @()
     foreach ($profile in @('main','early','intraday')) {
         $serverFolder = if ($profile -eq 'main') { 'weatherbot' } elseif ($profile -eq 'early') { 'weatherbot-early' } else { 'weatherbot-intraday' }
         $fileName = if ($profile -eq 'main') { 'SERVER_REPORT.md' } elseif ($profile -eq 'early') { 'EARLY_SERVER_REPORT.md' } else { 'INTRADAY_SERVER_REPORT.md' }
         $destination = Join-Path $outDir $fileName
         $temporary = "$destination.download"
-        & scp @sshArgs "${serverTarget}:/opt/$serverFolder/outputs/REPORT.md" $temporary
-        if ($LASTEXITCODE -ne 0) { throw "Не удалось скачать отчёт $profile. Старые файлы не считаются свежими." }
-        Move-Item -LiteralPath $temporary -Destination $destination -Force
+        Invoke-ReportTransfer 'scp' ($sshArgs + @("${serverTarget}:/opt/$serverFolder/outputs/REPORT.md", $temporary))
+        $downloads += @{ Source = $temporary; Destination = $destination }
+    }
+    $forecastReport = Join-Path $outDir 'FORECAST_COMPARISON_REPORT.md'
+    $hasForecastReport = @($serviceState -match '^forecast=').Count -gt 0
+    if ($hasForecastReport) {
+        $temporary = "$forecastReport.download"
+        Invoke-ReportTransfer 'scp' ($sshArgs + @("${serverTarget}:/var/lib/weatherbot-forecast/FORECAST_COMPARISON.md", $temporary))
+        $downloads += @{ Source = $temporary; Destination = $forecastReport }
+    }
+    foreach ($download in $downloads) {
+        Move-Item -LiteralPath $download.Source -Destination $download.Destination -Force
     }
     $mainText = Get-Content -LiteralPath (Join-Path $outDir 'SERVER_REPORT.md') -Raw -Encoding UTF8
     $earlyText = Get-Content -LiteralPath (Join-Path $outDir 'EARLY_SERVER_REPORT.md') -Raw -Encoding UTF8
@@ -76,7 +96,7 @@ try {
                 $pending = Read-Field $body 'ожидают исполнения: (\d+)'
                 $feedState = Read-Field $body 'Лента сделок: ([^\r\n]+)'
                 $history = "Лимитных заявок и выходов в ожидании: $pending. Лента: $feedState"
-                $note = 'Версия 2: лимитные покупки, частичные выходы и объединение YES/NO. Все деньги виртуальные.'
+                $note = 'В сравнении ниже учитываются только новые заявки и изменение результата по закрытым сделкам.'
             }
         }
         $lines = @(
@@ -88,13 +108,38 @@ try {
         )
         return ($lines + $comparison + @($note)) -join "`r`n"
     }
+    $parallel = @()
+    if ($intradayText -match '(?m)^## Параллельное исполнение') {
+        $parallel = @('', 'СРАВНЕНИЕ ВНУТРИДНЕВНЫХ ВЕРСИЙ',
+            'V2 ждёт продажи ниже лимита. V3 учитывает также сделки по лимиту и парные покупки YES/NO после очереди.',
+            (Read-Field $intradayText '(?m)^(Сравнение с [^\r\n]+)'),
+            (Read-Field $intradayText '(?m)^(V2 [|] заявок [^\r\n]+)'),
+            (Read-Field $intradayText '(?m)^(V3 [|] заявок [^\r\n]+)'),
+            (Read-Field $intradayText '(?m)^(V3 [|] частей [^\r\n]+)'))
+        if ($intradayText -match '(?m)^(С [0-9.]+ [0-9:]+ МСК [|] заявок V2 [^\r\n]+)') {
+            $parallel += $Matches[1]
+        }
+    }
+    if ($hasForecastReport) {
+        $comparisonText = Get-Content -LiteralPath $forecastReport -Raw -Encoding UTF8
+        $parallel += @('', 'ТОЧНОСТЬ ПРОГНОЗОВ — без заявок. Старая → новая. Меньше Brier — лучше.')
+        if ($serviceState -notcontains 'forecast=active') { $parallel += 'Служба сравнения остановлена. Показаны последние сохранённые результаты.' }
+        $parallel += Read-Field $comparisonText '(?m)^(Обновлено [^\r\n]+)'
+        $parallel += Read-Field $comparisonText '(?m)^(После запуска пар прогнозов [^\r\n]+)'
+        $liveRows = [regex]::Matches($comparisonText,'(?m)^(В день события|За день|За два дня) — [^\r\n]+')
+        foreach ($row in ($liveRows | Select-Object -First 3)) {
+            if ($row.Value -match 'Brier') { $parallel += $row.Value }
+        }
+        $parallel += 'Проверка на архиве и прогнозы по дням — FORECAST_COMPARISON_REPORT.md.'
+    }
     $summary = @(
         'РЕЗУЛЬТАТЫ ПОГОДНЫХ БОТОВ',
         ('Скачано: ' + (Get-Date -Format 'dd.MM.yyyy HH:mm:ss zzz')),
         'Только виртуальные деньги. Каждый режим имеет собственный депозит $1000 и лимит $10 на событие.',
         '', (Short-Report 'ОСНОВНОЙ — порог 30 дней' 'weatherbot.service' $mainText),
         '', (Short-Report 'ПРОБНЫЙ — порог 14 дней' 'weatherbot-early.service' $earlyText),
-        '', (Short-Report 'ВНУТРИДНЕВНОЙ — три семейства прогнозов + наблюдения' 'weatherbot-intraday.service' $intradayText),
+        '', (Short-Report 'ВНУТРИДНЕВНОЙ V2 — за всё время' 'weatherbot-intraday.service' $intradayText),
+        ($parallel -join "`r`n"),
         '', 'Обновить: снова откройте SHOW_RESULTS.cmd. Компьютер можно выключать.',
         'Подробности: SERVER_REPORT.md, EARLY_SERVER_REPORT.md и INTRADAY_SERVER_REPORT.md в этой же папке.'
     ) -join "`r`n"

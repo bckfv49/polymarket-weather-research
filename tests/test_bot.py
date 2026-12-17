@@ -22,6 +22,43 @@ def event(day='2026-12-03',eid='e'):
 
 
 class CoreTests(unittest.TestCase):
+    def test_book_rejects_bad_prices_and_drops_zero_sizes(self):
+        from weatherbot.collector import normalize_book
+        book = {'asset_id':'test','timestamp':1700000000000,
+                'asks':[{'price':.11,'size':0},{'price':.23,'size':2}],
+                'bids':[{'price':.22,'size':5}]}
+        normalize_book(book,'test',20)
+        self.assertEqual(len(book['asks']),1)
+        for size in ('nan', 'inf', -1):
+            with self.assertRaises(ValueError):
+                normalize_book(dict(book,bids=[{'price':.1,'size':size}]),'test',20)
+        with self.assertRaises(ValueError):
+            normalize_book(dict(book,bids=[{'price':.24,'size':1}]),'test',20)
+
+    def test_temperature_labels(self):
+        for label in ('34-35°F', '34°F to 35°F', '34°F – 35°F'):
+            self.assertEqual(bounds(label), (34, 35))
+        self.assertEqual(bounds('−3°F to −2°F'), (-3, -2))
+        self.assertEqual(bounds('33°F or below'), (None, 33))
+        self.assertEqual(bounds('52°F or higher'), (52, None))
+        self.assertEqual(bounds('40°F'), (40, 40))
+        for label in ('34°F to 35°C', '34°F or 35°F', '34°F to', '34°F to 33°F'):
+            with self.assertRaises(ValueError):
+                bounds(label)
+
+    def test_invalid_resolution_never_selects_a_winner(self):
+        m = dict(id='m', closed=True, resolutionStatus='resolved',
+                 outcomes=['Yes', 'No'], outcomePrices=['1', '0'])
+        for prices in (['NaN', '0'], ['?', '0'], None):
+            self.assertIsNone(official_winner({'markets': [dict(m, outcomePrices=prices)]}))
+        self.assertIsNone(official_winner({'markets': [dict(m, outcomes=['Yes','Yes'])]}))
+        self.assertIsNone(official_winner({'markets': [m, dict(m, outcomePrices=[0,1])]}))
+
+    def test_ignore_unrelated_metar_remark_and_parse_missing_dew_point(self):
+        self.assertEqual(metar_temp('METAR KLGA 18/12 RMK 19/22'), 18)
+        self.assertEqual(metar_temp('METAR KLGA M10/ A3003'), -10)
+        self.assertIsNone(metar_temp('METAR KLGA RMK 19/22'))
+
     def test_log_loss_preserves_impossible_outcome(self):
         self.assertEqual(log_loss({'a':1.,'b':0.},'a'),0)
         self.assertTrue(math.isinf(log_loss({'a':1.,'b':0.},'b')))
@@ -132,6 +169,37 @@ class DatabaseTests(unittest.TestCase):
     def ready(self):
         self.save_event(self.e); self.forecast(); self.history()
         for b in self.e['bins']:self.book(b['yes'])
+
+    def test_training_ignores_late_and_wrong_day_data(self):
+        self.ready()
+        forecast=eligible_forecast(self.db,self.e['day'],self.at,self.cfg)
+        self.assertEqual(len(training(self.db,self.e,self.at,forecast,self.cfg)),2)
+        with self.db:
+            self.db.execute("UPDATE forecasts SET day='1999-01-01' WHERE id=(SELECT forecast_id FROM decisions WHERE event_id='old2')")
+            self.db.execute("UPDATE forecasts SET received=? WHERE id=(SELECT forecast_id FROM decisions WHERE event_id='old3')",(stamp(self.at),))
+        self.assertEqual(training(self.db,self.e,self.at,forecast,self.cfg),[])
+
+    def test_changed_tick_prevents_old_limit_order(self):
+        self.ready()
+        decide(self.db,self.cfg,self.at)
+        self.e['bins'][1]['tick']=.01
+        with self.db:
+            self.db.execute("UPDATE events SET parsed=? WHERE id='e'",(dump(self.e),))
+        self.book(at=self.at+timedelta(seconds=31))
+        execute_pending(self.db,self.cfg,self.at+timedelta(seconds=33))
+        self.assertEqual(balance(self.db),100)
+        self.assertEqual(self.db.execute("SELECT status FROM decisions WHERE event_id='e'").fetchone()[0],'skip')
+
+    def test_packed_and_text_responses_survive_restart(self):
+        from weatherbot.body_codec import pack_body
+        body = dump({'example':'данные'*500})
+        packed = pack_body(body)
+        self.assertIsInstance(packed,bytes)
+        with self.db:
+            self.db.executemany("INSERT INTO requests(body) VALUES(?)",[(body,),(packed,)])
+        self.db.close()
+        self.db=connect(self.path,100)
+        self.assertEqual([r['body'] for r in self.db.execute('SELECT * FROM requests')],[body,body])
 
     def test_future_received_forecast_rejected(self):
         self.forecast(received=self.at+timedelta(seconds=1))
@@ -262,6 +330,17 @@ class DatabaseTests(unittest.TestCase):
     def test_unresolved_position_remains_open(self):
         self.ready();decide(self.db,self.cfg,self.at)
         self.book(at=self.at+timedelta(seconds=31));execute_pending(self.db,self.cfg,self.at+timedelta(seconds=33));settle(self.db)
+        self.assertIsNone(self.db.execute('SELECT settled FROM positions').fetchone()[0])
+
+    def test_replaced_market_is_not_booked_as_a_loss(self):
+        self.ready();decide(self.db,self.cfg,self.at)
+        self.book(at=self.at+timedelta(seconds=31))
+        execute_pending(self.db,self.cfg,self.at+timedelta(seconds=33))
+        self.e['bins'][1]['id']='replaced'
+        with self.db:
+            self.db.execute("UPDATE events SET parsed=? WHERE id='e'",(dump(self.e),))
+            self.db.execute('INSERT INTO results VALUES(?,?,?,?)',('e','replaced',stamp(self.at+timedelta(days=2)),0))
+        settle(self.db)
         self.assertIsNone(self.db.execute('SELECT settled FROM positions').fetchone()[0])
 
     def test_report_empty_db(self):

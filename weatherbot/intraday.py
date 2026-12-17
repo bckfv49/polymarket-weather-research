@@ -1,5 +1,6 @@
 """Independent paper account; no wallet, signatures, or exchange writes."""
 import argparse
+from collections import deque
 import hashlib
 import json
 import logging
@@ -10,8 +11,8 @@ from pathlib import Path
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from .__main__ import ROOT,load_config
-from .collector import collect
-from .core import now,stamp,dt,dump,fill,fee_per_share,official_winner,brier,log_loss
+from .collector import collect, normalize_book
+from .core import now,stamp,dt,dump,fill,fee_per_share,official_winner,brier,log_loss,current_book,matches_holding
 from .storage import connect,balance,meta
 from .network import HTTP
 from .intraday_model import predict,kelly_budget,day_bounds,VERSION
@@ -19,6 +20,7 @@ from .portfolio import scenarios,target_increment
 
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS i_predictions(id TEXT PRIMARY KEY,event_id TEXT,created TEXT,payload TEXT);
+CREATE INDEX IF NOT EXISTS i_prediction_time ON i_predictions(created,id);
 CREATE TABLE IF NOT EXISTS i_orders(id TEXT PRIMARY KEY,event_id TEXT,market_id TEXT,token TEXT,side TEXT,
  created TEXT,execute_after TEXT,expires TEXT,status TEXT,reason TEXT,payload TEXT,
  shares REAL DEFAULT 0,cost REAL DEFAULT 0,fee REAL DEFAULT 0,book_id INTEGER,settled TEXT,payout REAL);
@@ -36,18 +38,21 @@ def open_db(cfg):
     if cfg.get('execution_v2'):
         from .execution_v2 import init
         init(db)
+        if cfg.get('parallel_v3'):
+            from .parallel import start
+            start(db)
     return db
 
 
 def latest_request(db,source,at,max_age):
-    row=db.execute('SELECT * FROM requests WHERE source=? AND error IS NULL AND received<=? ORDER BY id DESC LIMIT 1',
+    row=db.execute('SELECT * FROM requests WHERE source=? AND error IS NULL AND received<=? ORDER BY received DESC,id DESC LIMIT 1',
                    (source,stamp(at))).fetchone()
     if not row or (at-dt(row['received'])).total_seconds()>max_age:raise ValueError('Нет свежих данных '+source)
     return row
 
 
 def ensemble(db,cfg):
-    last=db.execute("SELECT received FROM requests WHERE source='ENSEMBLE' AND error IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+    last=db.execute("SELECT received FROM requests WHERE source='ENSEMBLE' AND error IS NULL ORDER BY received DESC,id DESC LIMIT 1").fetchone()
     if last and (now()-dt(last[0])).total_seconds()<1800:return
     cache=json.loads(db.execute("SELECT value FROM meta WHERE key='station_cache'").fetchone()[0])
     params={'latitude':cache['lat'],'longitude':cache['lon'],'hourly':'temperature_2m',
@@ -66,12 +71,7 @@ def collect_no_books(db,cfg):
             if not b['tradable']:continue
             try:
                 raw,received,rid=http.get('CLOB_NO','https://clob.polymarket.com/book?'+urlencode({'token_id':b['no']}))
-                if str(raw['asset_id'])!=b['no']:raise ValueError('Стакан другого токена')
-                source_time=stamp(datetime.fromtimestamp(int(raw['timestamp'])/1000,timezone.utc))
-                for side,reverse in [('asks',False),('bids',True)]:
-                    levels=raw.get(side,[])
-                    if any(not math.isfinite(float(x['price'])) or not math.isfinite(float(x['size'])) or not 0<=float(x['price'])<=1 or float(x['size'])<0 for x in levels):raise ValueError('Некорректный стакан')
-                    raw[side]=sorted(levels,key=lambda x:float(x['price']),reverse=reverse)[:cfg['book_levels']]
+                source_time=normalize_book(raw,b['no'],cfg['book_levels'])
                 with db:db.execute('INSERT INTO books(event_id,market_id,token,received,source_time,body,request_id) VALUES(?,?,?,?,?,?,?)',
                     (e['id'],b['id'],b['no'],received,source_time,dump(raw),rid))
             except Exception as exc:errors.append(str(exc))
@@ -79,7 +79,7 @@ def collect_no_books(db,cfg):
 
 
 def safe_book(db,token,at):
-    row=db.execute('SELECT * FROM books WHERE token=? AND received<=? ORDER BY id DESC LIMIT 1',(token,stamp(at))).fetchone()
+    row=db.execute('SELECT * FROM books WHERE token=? AND received<=? ORDER BY received DESC,id DESC LIMIT 1',(token,stamp(at))).fetchone()
     if not row or not valid_book_age(row,at):return None
     raw=json.loads(row['body']);asks=raw.get('asks',[]);bids=raw.get('bids',[])
     if not asks or not bids:return None
@@ -89,7 +89,7 @@ def safe_book(db,token,at):
 
 
 def valid_book_age(row,at):
-    return 0<=(at-dt(row['received'])).total_seconds()<=180 and 0<=(dt(row['received'])-dt(row['source_time'])).total_seconds()<=180
+    return current_book(row['source_time'],row['received'],at,180)
 
 
 def risk_room(db,event_id,cfg,at,exclude=None):
@@ -120,7 +120,7 @@ def settle_orders(db,at=None):
         event=json.loads(row['parsed']);payload=json.loads(order['payload'])
         if event['skip'] or event['rules_hash']!=payload['rules_hash']:continue
         winner=official_winner(json.loads(row['raw']))
-        if not winner:continue
+        if not winner or not matches_holding(event,order,winner):continue
         won=(winner==order['market_id']) == (order['side']=='YES')
         payout=order['shares'] if won else 0.
         with db:
@@ -237,28 +237,43 @@ def evaluate(db,cfg,at=None,paused=False):
 def report(db,cfg):
     if cfg.get('execution_v2'):
         from .execution_v2 import report as report_v2
-        return report_v2(db,cfg)
+        text=report_v2(db,cfg)
+        if cfg.get('parallel_v3'):
+            from .parallel import summary
+            text+='\n## Параллельное исполнение\n'+summary(db)+'\n'
+            text+='V3 учитывает парные покупки и продажи по лимиту после очереди. Результат включает закрытие ранее открытых позиций.\n'
+        return text
     orders=db.execute('SELECT * FROM i_orders ORDER BY created').fetchall()
     done=[r for r in orders if r['status']=='settled'];opened=[r for r in orders if r['status']=='filled']
     last=db.execute("SELECT value FROM meta WHERE key='i_cycle'").fetchone();cycle=json.loads(last[0]) if last else {}
     good=db.execute("SELECT value FROM meta WHERE key='i_success'").fetchone()
-    predictions=db.execute('SELECT * FROM i_predictions ORDER BY created').fetchall()
-    groups={};seen=set()
-    for r in predictions:
-        p=json.loads(r['payload']);result=db.execute('SELECT winner FROM results WHERE event_id=?',(r['event_id'],)).fetchone()
-        if not result or not p.get('probabilities') or not p.get('market_probabilities'):continue
-        current=db.execute('SELECT parsed,raw FROM events WHERE id=?',(r['event_id'],)).fetchone()
-        if not current:continue
-        current_event=json.loads(current['parsed'])
-        if current_event['skip'] or current_event['rules_hash']!=p['event']['rules_hash']:continue
-        if official_winner(json.loads(current['raw']))!=result['winner']:continue
+    predictions=deque(maxlen=6)
+    verified = {}
+    for row in db.execute("""SELECT e.id,e.parsed,e.raw,r.winner,r.known_at FROM events e
+                              JOIN results r ON r.event_id=e.id"""):
+        event = json.loads(row['parsed'])
+        if not event['skip'] and official_winner(json.loads(row['raw'])) == row['winner']:
+            verified[row['id']] = (event['rules_hash'], row['winner'], dt(row['known_at']))
+    groups={};seen=set();coverage={}
+    for r in db.execute('SELECT * FROM i_predictions ORDER BY created,id'):
+        predictions.append(r)
+        if r['event_id'] not in verified:
+            continue
+        rules,win,known_at = verified[r['event_id']]
+        if dt(r['created']) >= known_at:
+            continue
+        p=json.loads(r['payload'])
+        if not p.get('probabilities') or rules!=p['event']['rules_hash'] or win not in p['probabilities']:continue
         local=dt(r['created']).astimezone(ZoneInfo(cfg['timezone']))
         lead=(date.fromisoformat(p['event']['day'])-local.date()).days
+        days, matched = coverage.setdefault(lead, (set(), set()))
+        days.add(r['event_id'])
+        if not p.get('market_probabilities') or p['probabilities'].keys()!=p['market_probabilities'].keys():continue
+        matched.add(r['event_id'])
         # One forecast per event/local hour; never call correlated snapshots independent days.
         key=(r['event_id'],lead,local.hour)
         if key in seen:continue
         seen.add(key);g=groups.setdefault((lead,local.hour),[])
-        win=result['winner']
         g.append((brier(p['probabilities'],win),brier(p['market_probabilities'],win),log_loss(p['probabilities'],win),log_loss(p['market_probabilities'],win)))
     lines=['# Внутридневной бот NYC — виртуальные сделки','Тип: внутридневной ансамбль',f'Создан: {stamp()} (UTC).',
            'Модель: ECMWF + GEFS + ICON + наблюдения KLGA; пересчёт каждые 15 минут.',
@@ -270,7 +285,7 @@ def report(db,cfg):
            f"Последний полностью успешный сбор: {good[0] if good else 'ещё не было'}",
            f"Последний цикл: {cycle.get('time','—')}; ошибки: {dump(cycle.get('errors',[]))}.",
            '', '## Решения']
-    for r in predictions[-6:]:
+    for r in predictions:
         p=json.loads(r['payload'])
         lines.append(f"{r['created']} | {p['event']['day']} | {p['reason']}")
         if p.get('models'):lines.append('Модели: '+dump(p['models']))
@@ -285,6 +300,11 @@ def report(db,cfg):
         lines.append(f"{when} | NYC {e.get('day',r['event_id'])} | {label} — {r['side']} | {state} | стоимость ${r['cost']:.4f} | {r['reason']}")
     lines+=['','## Качество на одинаковых событиях и часах',
             'Разные часы одного дня зависимы. В каждой группе одно событие учитывается один раз. Меньше ошибка — лучше.']
+    if coverage:
+        lines.append('Для сравнения нужны цены всех диапазонов в момент прогноза хотя бы один раз за день.')
+    for lead,(days,matched) in sorted(coverage.items()):
+        horizon = {0:'В день события', 1:'За день', 2:'За два дня'}.get(lead,f'За {lead} дн.')
+        lines.append(f'{horizon} — событий с полными ценами рынка {len(matched)} из {len(days)} с прогнозом.')
     for (lead,hour),g in sorted(groups.items()):
         means=[sum(x[i] for x in g)/len(g) for i in range(4)]
         lines.append(f'За {lead} дн., {hour:02}:00 NYC: событий {len(g)}, Brier модель/рынок {means[0]:.5f}/{means[1]:.5f}; log-loss {means[2]:.5f}/{means[3]:.5f}.')
@@ -312,12 +332,20 @@ def cycle(db,cfg):
     try:ensemble(db,cfg)
     except Exception as exc:errors.append('ENSEMBLE: '+str(exc))
     if cfg.get('execution_v2'):
-        from .execution_v2 import tick,audit,evaluate as evaluate_v2
-        tick(db,cfg,paused=paused);audit(db)
+        from .execution_v2 import evaluate as evaluate_v2, market_snapshot
+        from .parallel import tick_both,Shadow
+        tick_both(db,cfg,paused)
     else:
         execute_orders(db,cfg,paused=paused)
         settle_orders(db)
-    try:decisions=(evaluate_v2 if cfg.get('execution_v2') else evaluate)(db,cfg,paused=paused)
+    try:
+        if cfg.get('execution_v2'):
+            at, market = market_snapshot(db)
+            decisions = evaluate_v2(db,cfg,at=at,paused=paused,market=market)
+            if cfg.get('parallel_v3'):
+                evaluate_v2(Shadow(db),{**cfg,'paired_execution':True},at=at,paused=paused,market=market)
+        else:
+            decisions = evaluate(db,cfg,paused=paused)
     except Exception as exc:errors.append('MODEL: '+str(exc));decisions=[]
     data={'time':stamp(),'errors':errors,'decisions':decisions}
     meta(db,'i_cycle',dump(data))
@@ -349,9 +377,9 @@ def main():
             for second in range(wait):
                 time.sleep(1)
                 if cfg.get('execution_v2') and second%2==0:
-                    from .execution_v2 import tick,audit
+                    from .parallel import tick_both
                     try:
-                        tick(db,cfg,paused=(ROOT/'outputs/PAUSE_INTRADAY').exists());audit(db)
+                        tick_both(db,cfg,(ROOT/'outputs/PAUSE_INTRADAY').exists())
                     except Exception:logging.exception('Ошибка проверки исполнения v2')
     except KeyboardInterrupt:print('Остановлен; счёт сохранён.',flush=True)
     finally:

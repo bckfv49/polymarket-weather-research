@@ -44,8 +44,8 @@ def status(db,cfg):
     last = db.execute("SELECT value FROM meta WHERE key='last_success'").fetchone()
     lines = ['Свежесть источников (UTC)', 'Последний полностью успешный сбор: '+(last[0] if last else 'ещё не было')]
     for row in db.execute('SELECT source,max(received) AS latest FROM requests GROUP BY source ORDER BY source'):
-        good = db.execute('SELECT received FROM requests WHERE source=? AND error IS NULL ORDER BY id DESC LIMIT 1',(row['source'],)).fetchone()
-        latest = db.execute('SELECT error FROM requests WHERE source=? ORDER BY id DESC LIMIT 1',(row['source'],)).fetchone()
+        good = db.execute('SELECT received FROM requests WHERE source=? AND error IS NULL ORDER BY received DESC,id DESC LIMIT 1',(row['source'],)).fetchone()
+        latest = db.execute('SELECT error FROM requests WHERE source=? ORDER BY received DESC,id DESC LIMIT 1',(row['source'],)).fetchone()
         age = f"{(now()-dt(good[0])).total_seconds()/60:.1f} мин" if good else 'нет успешного ответа'
         lines.append(f"{row['source']}: {good[0] if good else '—'}; возраст {age}; последняя ошибка: {latest[0] or 'нет'}")
     f = db.execute('SELECT * FROM forecasts ORDER BY id DESC LIMIT 1').fetchone()

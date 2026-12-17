@@ -1,4 +1,7 @@
+from .body_codec import pack_body
 import json
+import math
+from http.client import HTTPException
 import time
 import urllib.request
 import urllib.error
@@ -25,16 +28,17 @@ class HTTP:
                     source_time = r.headers.get('Date')
                     body = r.read().decode('utf-8')
                 data = json.loads(body)
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, HTTPException) as exc:
                 last = exc
                 error = str(exc)
                 status = getattr(exc, 'code', None)
                 if isinstance(exc, urllib.error.HTTPError):
-                    retry_after = exc.headers.get('Retry-After')
+                    retry_after = (exc.headers or {}).get('Retry-After')
+                    exc.close()
             received = stamp()
             with self.db:
                 rid = self.db.execute('INSERT INTO requests(source,url,received,source_time,status,error,body) VALUES(?,?,?,?,?,?,?)',
-                                      (source,url,received,source_time,status,error,body)).lastrowid
+                                      (source,url,received,source_time,status,error,pack_body(body))).lastrowid
             if error is None:
                 return data, received, rid
             if status in (400,401,403,404):
@@ -46,8 +50,10 @@ class HTTP:
                 except ValueError:
                     try:
                         delay = (parsedate_to_datetime(retry_after)-now()).total_seconds()
-                    except ValueError:
+                    except (ValueError,TypeError,OverflowError):
                         pass
+                if not math.isfinite(delay) or delay > 31536000:
+                    delay = 2**attempt
             # Long Retry-After: don't hammer the source; defer to next collection.
             if delay > 30:
                 with self.db:

@@ -1,6 +1,6 @@
 import json
 from datetime import timedelta
-from .core import MODEL, RULE, stamp, now, dt, dump, cutoff, probabilities, fill, fee_per_share
+from .core import MODEL, RULE, stamp, now, dt, dump, cutoff, probabilities, fill, fee_per_share, current_book
 from .storage import balance, settle
 
 COMPARISON_HOURS = (3, 6)
@@ -17,15 +17,19 @@ def training(db, event, at, forecast, cfg):
                          FROM truths t JOIN events e ON e.id=t.event_id JOIN decisions d ON d.event_id=e.id
                          JOIN forecasts f ON f.id=d.forecast_id
                          WHERE t.known_at<=? AND e.day<? AND e.day>=? AND f.model=?
+                           AND f.day=e.day AND f.received<=d.cutoff AND f.issued<=d.cutoff
+                           AND f.generated<=d.cutoff AND d.created<=?
                          ORDER BY e.day''',
-                      (stamp(at),event['day'],(at-timedelta(days=cfg['training_lookback_days'])).date().isoformat(),MODEL)).fetchall()
+                      (stamp(at),event['day'],(at-timedelta(days=cfg['training_lookback_days'])).date().isoformat(),MODEL,stamp(at))).fetchall()
     samples = {}
     current_age = (at-dt(forecast['issued'])).total_seconds()/3600
     for row in rows:
         old = json.loads(row['parsed'])
         payload = json.loads(row['payload'])
         age = (dt(row['cutoff'])-dt(row['issued'])).total_seconds()/3600
-        if old.get('rule_version') != RULE or old.get('station') != event['station']:
+        if old.get('skip') or old.get('rule_version') != RULE or old.get('station') != event['station']:
+            continue
+        if payload.get('event',old).get('rules_hash') != old.get('rules_hash'):
             continue
         if payload.get('config',{}).get('decision_local_time') != cfg['decision_local_time']:
             continue
@@ -39,9 +43,7 @@ def training(db, event, at, forecast, cfg):
 def fresh_book(row, at, cfg):
     if row is None:
         return False
-    max_age = cfg['max_book_age_seconds']
-    return (0 <= (at-dt(row['received'])).total_seconds() <= max_age
-            and 0 <= (dt(row['received'])-dt(row['source_time'])).total_seconds() <= max_age)
+    return current_book(row['source_time'],row['received'],at,cfg['max_book_age_seconds'])
 
 
 def latest_book(db, token, at):
@@ -162,9 +164,14 @@ def execute_pending(db,cfg,clock=None):
             continue
         reason = None
         event_row = db.execute('SELECT parsed FROM events WHERE id=?',(row['event_id'],)).fetchone()
-        latest_event = json.loads(event_row['parsed'])
-        if latest_event['rules_hash'] != payload['event']['rules_hash'] or latest_event['closed']:
-            reason = 'Правила изменились или событие закрыто до исполнения'
+        latest_event = json.loads(event_row['parsed']) if event_row else {}
+        current_bin = next((b for b in latest_event.get('bins',[]) if b['id']==chosen['market_id']), None)
+        planned_bin = next((b for b in payload['event']['bins'] if b['id']==chosen['market_id']), None)
+        if (latest_event.get('skip') or latest_event.get('closed')
+                or latest_event.get('rules_hash') != payload['event']['rules_hash']
+                or not current_bin or not current_bin['tradable'] or not planned_bin
+                or any(current_bin[k] != planned_bin[k] for k in ('yes','no','tick','min_size','fee','lo','hi'))):
+            reason = 'Изменились условия рынка или приём заявок остановлен'
         if not book or book['received'] > payload['expires']:
             reason = 'Нет стакана в пределах срока исполнения'
         elif not fresh_book(book,dt(book['received']),payload['config']):

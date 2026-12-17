@@ -1,0 +1,23 @@
+[Unit]
+Description=KLGA forecast accuracy comparison (read-only inputs)
+After=weatherbot-intraday.service
+
+[Service]
+User=weatherbot-intraday
+Group=weatherbot-intraday
+WorkingDirectory=/opt/weatherbot-intraday
+StateDirectory=weatherbot-forecast
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/weatherbot-intraday/.venv/bin/python -B -m weatherbot.forecast_lab watch --source /opt/weatherbot-intraday/outputs/weather.sqlite3 --output /var/lib/weatherbot-forecast
+Restart=always
+RestartSec=15
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

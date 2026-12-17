@@ -12,8 +12,10 @@ def record(db,message,generation,received=None,books=None):
     kind=message.get('event_type');token=str(message.get('asset_id',''))
     if kind not in ('book','price_change','last_trade_price','tick_size_change'):return
     source=datetime.fromtimestamp(float(message['timestamp'])/1000,timezone.utc)
-    if not 0<=(received-source).total_seconds()<=15:
-        # A stale snapshot can be ignored; stale trade volume cannot advance a queue.
+    # Initial books carry the time of the last book change. Quiet tokens
+    # still need that baseline before their first incremental update.
+    age = (received-source).total_seconds()
+    if age < 0 or (kind != 'book' and age > 15):
         return
     if kind=='tick_size_change':raise ValueError('Tick changed; reset subscription and paper queues')
     if kind=='last_trade_price':
@@ -25,8 +27,14 @@ def record(db,message,generation,received=None,books=None):
         return
     changed=set()
     if kind=='book':
-        book={s:{str(float(x['price'])):float(x['size']) for x in message.get(s,[])} for s in ('bids','asks')}
+        book={s:{str(float(x['price'])):float(x['size']) for x in message.get(s,[])
+                 if float(x['size'])!=0} for s in ('bids','asks')}
         books[token]=book;changed.add(token)
+        # Older baselines may seed future deltas, but cannot be quoted now.
+        if age > 180:
+            with db:
+                db.execute('DELETE FROM v_ws_books WHERE token=? AND generation=?',(token,generation))
+            return
     else:
         for x in message.get('price_changes',[]):
             tok=str(x['asset_id'])
@@ -39,6 +47,15 @@ def record(db,message,generation,received=None,books=None):
         for tok in changed:
             raw={s:[{'price':p,'size':q} for p,q in levels.items()] for s,levels in books[tok].items()}
             if any(not math.isfinite(float(x[k])) for s in raw.values() for x in s for k in ('price','size')):raise ValueError('Invalid stream book')
+            # Keep changes to the first five levels, bounded across all tokens.
+            levels=dump({side:sorted(((float(k),v) for k,v in values.items()),
+                                     reverse=side=='bids')[:5] for side,values in books[tok].items()})
+            prev=db.execute('SELECT generation,levels FROM v_depth WHERE token=? ORDER BY id DESC LIMIT 1',(tok,)).fetchone()
+            if not prev or tuple(prev)!=(generation,levels):
+                seq=db.execute('INSERT INTO v_depth(token,received,time,generation,levels) VALUES(?,?,?,?,?)',
+                               (tok,stamp(received),stamp(source),generation,levels)).lastrowid
+                if seq%5000==0:
+                    db.execute('DELETE FROM v_depth WHERE id<=?',(seq-1000000,))
             db.execute('INSERT OR REPLACE INTO v_ws_books VALUES(?,?,?,?,?)',(tok,stamp(received),stamp(source),generation,dump(raw)))
 
 class MarketStream:

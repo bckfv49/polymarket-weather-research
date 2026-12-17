@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 from datetime import datetime, date, time, timedelta
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -21,7 +22,7 @@ def save_event(db, cfg, raw, received, rid):
     with db:
         db.execute('INSERT OR REPLACE INTO events VALUES(?,?,?,?,?)', (event['id'],event['day'],received,dump(event),dump(raw)))
         db.execute('INSERT INTO event_versions(event_id,received,parsed) VALUES(?,?,?)', (event['id'],received,dump(event)))
-        winner = official_winner(raw)
+        winner = None if event['skip'] else official_winner(raw)
         if winner:
             old = db.execute('SELECT winner FROM results WHERE event_id=?', (event['id'],)).fetchone()
             if old and old['winner'] != winner:
@@ -56,6 +57,8 @@ def collect_forecast(db, http, cfg):
         if end-start != timedelta(hours=1) or period.get('temperature') is None:
             continue
         value = float(period['temperature'])
+        if not math.isfinite(value):
+            continue
         if period['temperatureUnit'] == 'C':
             value = value*1.8+32
         elif period['temperatureUnit'] != 'F':
@@ -76,6 +79,26 @@ def collect_forecast(db, http, cfg):
     return count
 
 
+def normalize_book(raw, token, depth):
+    """Keep only executable levels, consistently for YES and NO."""
+    if str(raw.get('asset_id')) != token:
+        raise ValueError('Стакан другого токена')
+    source_time = stamp(datetime.fromtimestamp(int(raw['timestamp'])/1000, UTC))
+    for side in ('asks', 'bids'):
+        levels = []
+        for item in raw.get(side, []):
+            price, size = float(item['price']), float(item['size'])
+            if not 0 < price < 1 or not math.isfinite(size) or size < 0:
+                raise ValueError('Некорректный уровень стакана')
+            if size > 0:
+                levels.append(item)
+        levels.sort(key=lambda x: float(x['price']), reverse=side=='bids')
+        raw[side] = levels[:depth]
+    if raw['asks'] and raw['bids'] and float(raw['asks'][0]['price']) < float(raw['bids'][0]['price']):
+        raise ValueError('Цена покупки выше цены продажи')
+    return source_time
+
+
 def collect_books(db, http, cfg, events):
     count, errors = 0, 0
     for event in events:
@@ -86,19 +109,12 @@ def collect_books(db, http, cfg, events):
                 continue
             try:
                 raw, received, rid = http.get('CLOB', 'https://clob.polymarket.com/book?'+urlencode({'token_id': b['yes']}))
-                if str(raw.get('asset_id')) != b['yes']:
-                    raise ValueError('Стакан другого токена')
-                source_time = stamp(datetime.fromtimestamp(int(raw['timestamp'])/1000, UTC))
-                for side, reverse in [('asks',False),('bids',True)]:
-                    levels = raw.get(side, [])
-                    if any(not 0 <= float(x['price']) <= 1 or float(x['size']) < 0 for x in levels):
-                        raise ValueError('Некорректный уровень стакана')
-                    raw[side] = sorted(levels, key=lambda x: float(x['price']), reverse=reverse)[:cfg['book_levels']]
+                source_time = normalize_book(raw,b['yes'],cfg['book_levels'])
                 with db:
                     db.execute('INSERT INTO books(event_id,market_id,token,received,source_time,body,request_id) VALUES(?,?,?,?,?,?,?)',
                                (event['id'],b['id'],b['yes'],received,source_time,dump(raw),rid))
                 count += 1
-            except (RuntimeError, ValueError, KeyError) as exc:
+            except (RuntimeError, ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
                 errors += 1
                 LOG.warning('%s: %s', b['label'], exc)
     return count, errors
